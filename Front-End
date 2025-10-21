@@ -1,0 +1,155 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Kaspa Pixel Canvas</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 20px; }
+      #hud { display: flex; gap: 16px; align-items: center; margin-bottom: 12px; }
+      #canvas { image-rendering: pixelated; border: 1px solid #ccc; cursor: crosshair; }
+      .btn { padding: 6px 10px; border: 1px solid #222; background: #f5f5f5; cursor: pointer; }
+      input[type="color"] { width: 40px; height: 40px; padding: 0; border: none; background: none; }
+      #qr { font-family: monospace; white-space: pre-wrap; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+    </style>
+  </head>
+  <body>
+    <h2>Kaspa Pixel Canvas (1 pixel = 1 sompi)</h2>
+
+    <div id="hud">
+      <label>User ID:
+        <input id="userId" class="mono" value="demo-user-1" />
+      </label>
+      <span>Sompi balance: <strong id="balance">0</strong></span>
+      <input type="color" id="color" value="#000000" />
+      <button class="btn" id="buy10k">Buy 10,000 pixels</button>
+    </div>
+
+    <canvas id="canvas" width="512" height="512"></canvas>
+    <p>Click on the canvas to place a pixel. Each pixel costs <strong>1 sompi</strong>.</p>
+
+    <div id="invoiceBox" style="margin-top:12px"></div>
+
+    <script>
+      const ws = new WebSocket(`ws://${location.host}`);
+      const userIdInput = document.getElementById("userId");
+      const balanceEl = document.getElementById("balance");
+      const canvasEl = document.getElementById("canvas");
+      const ctx = canvasEl.getContext("2d");
+      const colorPicker = document.getElementById("color");
+      const invoiceBox = document.getElementById("invoiceBox");
+
+      // Scale drawing: we’ll draw 1 board pixel as 4x4 screen pixels for visibility
+      const SCALE = 4;
+      let boardWidth = 0, boardHeight = 0;
+
+      function argbToRgbaBytes(argb) {
+        const a = (argb >>> 24) & 0xff;
+        const r = (argb >>> 16) & 0xff;
+        const g = (argb >>> 8) & 0xff;
+        const b = (argb >>> 0) & 0xff;
+        return [r, g, b, a];
+      }
+
+      function hexToArgb(hex) {
+        // hex "#rrggbb"
+        const r = parseInt(hex.slice(1, 3), 16);
+        const g = parseInt(hex.slice(3, 5), 16);
+        const b = parseInt(hex.slice(5, 7), 16);
+        const a = 255;
+        return ((a << 24) | (r << 16) | (g << 8) | b) >>> 0;
+      }
+
+      function drawBoard(data) {
+        // data is [rows][cols] of 32-bit ARGB ints
+        boardHeight = data.length;
+        boardWidth = data[0].length;
+
+        canvasEl.width = boardWidth * SCALE;
+        canvasEl.height = boardHeight * SCALE;
+
+        for (let y = 0; y < boardHeight; y++) {
+          for (let x = 0; x < boardWidth; x++) {
+            const [r, g, b, a] = argbToRgbaBytes(data[y][x]);
+            ctx.fillStyle = `rgba(${r},${g},${b},${a/255})`;
+            ctx.fillRect(x * SCALE, y * SCALE, SCALE, SCALE);
+          }
+        }
+      }
+
+      canvasEl.addEventListener("click", (e) => {
+        const rect = canvasEl.getBoundingClientRect();
+        const cx = e.clientX - rect.left;
+        const cy = e.clientY - rect.top;
+        const x = Math.floor(cx / SCALE);
+        const y = Math.floor(cy / SCALE);
+        const argb = hexToArgb(colorPicker.value);
+        ws.send(JSON.stringify({ type: "paint", payload: { x, y, argb } }));
+      });
+
+      ws.addEventListener("open", () => {
+        ws.send(JSON.stringify({ type: "hello", payload: { userId: userIdInput.value } }));
+      });
+
+      ws.addEventListener("message", (evt) => {
+        const { type, payload } = JSON.parse(evt.data);
+        if (type === "canvas_init") {
+          drawBoard(payload.data);
+        }
+        if (type === "pixel_delta") {
+          const [r, g, b, a] = (function(argb){
+            const A=(argb>>>24)&0xff, R=(argb>>>16)&0xff, G=(argb>>>8)&0xff, B=(argb>>>0)&0xff;
+            return [R,G,B,A];
+          })(payload.argb);
+          ctx.fillStyle = `rgba(${r},${g},${b},${a/255})`;
+          ctx.fillRect(payload.x * SCALE, payload.y * SCALE, SCALE, SCALE);
+        }
+        if (type === "balance_update") {
+          if (payload.userId === userIdInput.value) {
+            balanceEl.textContent = String(payload.sompiBalance);
+          }
+        }
+        if (type === "error" && payload?.code === "INSUFFICIENT_FUNDS") {
+          alert("You need more sompi (pixels). Buy some first.");
+        }
+      });
+
+      // --- Buy pixels (creates an invoice) ---
+      document.getElementById("buy10k").addEventListener("click", async () => {
+        const pixels = 10_000; // costs 10k sompi
+        const r = await fetch("/api/invoices", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ userId: userIdInput.value, pixels })
+        });
+        const data = await r.json();
+        if (data.error) { alert(data.error); return; }
+
+        const { invoiceId, address, sompiAmount } = data;
+
+        invoiceBox.innerHTML = `
+          <div style="border:1px solid #ccc; padding:12px; margin-top:8px;">
+            <div><strong>Invoice:</strong> ${invoiceId}</div>
+            <div><strong>Pay to address:</strong> <span class="mono">${address}</span></div>
+            <div><strong>Amount (sompi):</strong> ${sompiAmount}</div>
+            <p>For sandbox: click “I paid” to simulate confirmation.</p>
+            <button class="btn" id="confirmBtn">I paid</button>
+          </div>
+        `;
+
+        document.getElementById("confirmBtn").onclick = async () => {
+          const rr = await fetch("/api/invoices/confirm", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ invoiceId })
+          });
+          const d2 = await rr.json();
+          if (d2.error) { alert(d2.error); return; }
+          alert("Payment confirmed (sandbox). Your balance is updated.");
+          invoiceBox.innerHTML = "";
+        };
+      });
+    </script>
+  </body>
+</html>
